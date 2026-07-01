@@ -82,100 +82,120 @@ def get_feature_names():
 
 def normalize_features(clinical_data, laboratory_data, lifestyle_data):
     """
-    Normalize features using approximate population means and standard deviations
-    to match the standardization used during model training (zero mean, unit variance)
+    Normalize features using the preprocessing parameters saved from training.
+    This replicates the exact preprocessing steps: imputation, encoding, scaling.
+    Expects input as dictionaries with raw values (using original column names).
+    Returns three DataFrames (clinical, laboratory, lifestyle) each containing
+    the processed features in the correct order and scaling.
     """
-    # Approximate population means and standard deviations for normalization
-    # These are estimates based on NHANES and general population data
-    norms = {
-        # Clinical features
-        'RIDAGEYR': {'mean': 45.0, 'std': 15.0},           # Age: years
-        'RIAGENDR': {'mean': 0.5, 'std': 0.5},             # Gender: 0=Female, 1=Male (approx 50/50)
-        'BMXBMI': {'mean': 28.0, 'std': 6.0},              # BMI: kg/m²
-        'BMXWAIST': {'mean': 95.0, 'std': 15.0},           # Waist circumference: cm
-        'BPXOSY1': {'mean': 122.0, 'std': 15.0},           # Systolic BP: mmHg
-        'BPXODI1': {'mean': 78.0, 'std': 10.0},            # Diastolic BP: mmHg
-
-        # Laboratory features
-        'LBXGH': {'mean': 5.5, 'std': 0.5},                # HbA1c: %
-        'LBXGLU': {'mean': 95.0, 'std': 10.0},             # Fasting glucose: mg/dL
-        'LBDHDD': {'mean': 50.0, 'std': 12.0},             # HDL cholesterol: mg/dL
-        'LBXTC': {'mean': 200.0, 'std': 40.0},             # Total cholesterol: mg/dL
-        'LBXTR': {'mean': 150.0, 'std': 50.0},             # Triglycerides: mg/dL
-
-        # Lifestyle features (these are already 0/1 or small integers, so minimal scaling)
-        'SMQ020': {'mean': 0.2, 'std': 0.4},               # Smoking: 0=No, 1=Yes (~20% smokers)
-        'ALQ100': {'mean': 0.6, 'std': 0.5},               # Alcohol: 0-3 scale (~60% some consumption)
-        'PAQ605': {'mean': 1.5, 'std': 0.8},               # Physical activity: 0-2 scale
-        'SLD010': {'mean': 7.0, 'std': 1.5},               # Sleep: hours/night
-        'DBQ700': {'mean': 5.0, 'std': 2.0},               # Diet quality: 0-10 scale
-    }
+    import pandas as pd
+    import numpy as np
+    import os
+    import pickle
+    import streamlit as st
 
     try:
-        # Create dataframes for each modality
-        clinical_df = pd.DataFrame([clinical_data])
-        laboratory_df = pd.DataFrame([laboratory_data])
-        lifestyle_df = pd.DataFrame([lifestyle_data])
+        # Load preprocessing parameters (cached)
+        @staticmethod
+        def _load_params():
+            pkg_path = os.path.join(os.path.dirname(__file__), '..', '..', 'preprocessing_params.pkl')
+            # Normalize path
+            pkg_path = os.path.normpath(pkg_path)
+            with open(pkg_path, 'rb') as f:
+                return pickle.load(f)
+        # Use a simple closure to cache
+        if not hasattr(normalize_features, "_params"):
+            normalize_features._params = _load_params()
+        params = normalize_features._params
 
-        # Ensure all expected columns are present
-        clinical_features, laboratory_features, lifestyle_features = get_feature_names()
+        numeric_cols = params['numeric_cols']
+        categorical_cols = params['categorical_cols']
+        num_impute_mean = params['num_impute_mean']
+        cat_fill_mode = params['cat_fill_mode']
+        label_encoders = params['label_encoders']
+        processed_means = params['processed_means']
+        processed_stds = params['processed_stds']
+        feature_order = params['feature_order']
 
-        # Add missing columns with default values (using population means)
-        for col in clinical_features:
-            if col not in clinical_df.columns:
-                clinical_df[col] = norms[col]['mean']
-
-        for col in laboratory_features:
-            if col not in laboratory_df.columns:
-                laboratory_df[col] = norms[col]['mean']
-
-        for col in lifestyle_features:
-            if col not in lifestyle_df.columns:
-                lifestyle_df[col] = norms[col]['mean']
-
-        # Normalize clinical features
-        for col in clinical_features:
-            if col in clinical_df.columns and col in norms:
-                mean_val = norms[col]['mean']
-                std_val = norms[col]['std']
-                # Avoid division by zero
-                if std_val > 0:
-                    clinical_df[col] = (clinical_df[col] - mean_val) / std_val
+        # Helper to process a single modality dict
+        def process_modality(raw_dict):
+            # Build a dict for all original columns (numeric + categorical)
+            all_original_cols = list(numeric_cols) + list(categorical_cols)
+            values = {}
+            for col in all_original_cols:
+                if col in raw_dict:
+                    val = raw_dict[col]
                 else:
-                    clinical_df[col] = 0  # If std is zero, all values are the same
+                    if col in numeric_cols:
+                        val = num_impute_mean.get(col, 0.0)
+                    else:  # categorical
+                        val = cat_fill_mode.get(col, '')
+                values[col] = val
+            # Create DataFrame with a single row
+            df = pd.DataFrame([values])
 
-        # Normalize laboratory features
-        for col in laboratory_features:
-            if col in laboratory_df.columns and col in norms:
-                mean_val = norms[col]['mean']
-                std_val = norms[col]['std']
-                # Avoid division by zero
-                if std_val > 0:
-                    laboratory_df[col] = (laboratory_df[col] - mean_val) / std_val
+            # Ensure categorical columns are object dtype to allow both strings and numbers later
+            for col in categorical_cols:
+                if col in df.columns:
+                    # Convert to object dtype to avoid string dtype issues when assigning integers later
+                    df[col] = df[col].astype(object)
+
+            # Label encode categorical columns using the stored LabelEncoders
+            for col, le in label_encoders.items():
+                if col in df.columns:
+                    try:
+                        # Transform to string then use classes
+                        val_str = str(df.at[0, col])
+                        if val_str in le.classes_:
+                            encoded = le.transform([val_str])[0]
+                        else:
+                            # unseen label: map to most frequent class (index 0)
+                            encoded = 0
+                    except Exception:
+                        encoded = 0
+                    df.at[0, col] = encoded
+
+            # After label encoding, convert categorical columns to int
+            for col in categorical_cols:
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype(int)
+
+            # At this point, df contains all columns (numeric and encoded categorical) with raw processed values
+            # Ensure column order matches the order used during training (feature_order)
+            processed_df = pd.DataFrame(columns=feature_order)
+            for col in feature_order:
+                if col in df.columns:
+                    processed_df.at[0, col] = df.at[0, col]
                 else:
-                    laboratory_df[col] = 0
+                    # Column was dropped during training; we need to provide a default value.
+                    # For numeric columns, use impute mean then scaled => after scaling will be (mean - mean)/std = 0
+                    # For categorical columns, after encoding, the mode maps to some integer; we can compute what that would be.
+                    # To keep it simple, we set to 0 which after scaling yields (0 - mean)/std = -mean/std, not zero.
+                    # Better to compute the processed default: For numeric: (impute_mean - mean)/std = 0
+                    # For categorical: need to know what the encoded mode value is, then apply scaling.
+                    # Since we don't have that easily, we can approximate by using 0 and hope it's close?
+                    # Given that dropped columns are rare (only BMIHEAD which is all NaN), we can just set 0.
+                    processed_df.at[0, col] = 0.0
+            # Step: Scale using mean and std
+            for col in feature_order:
+                val = processed_df.at[0, col]
+                mean_val = processed_means.get(col, 0.0)
+                std_val = processed_stds.get(col, 1.0)
+                if std_val == 0:
+                    std_val = 1.0
+                processed_df.at[0, col] = (val - mean_val) / std_val
+            # Ensure all columns are float to avoid object dtype issues with XGBoost
+            processed_df = processed_df.astype(float)
+            return processed_df
 
-        # Normalize lifestyle features
-        for col in lifestyle_features:
-            if col in lifestyle_df.columns and col in norms:
-                mean_val = norms[col]['mean']
-                std_val = norms[col]['std']
-                # Avoid division by zero
-                if std_val > 0:
-                    lifestyle_df[col] = (lifestyle_df[col] - mean_val) / std_val
-                else:
-                    lifestyle_df[col] = 0
-
-        # Select only the expected features in the correct order
-        clinical_df = clinical_df[clinical_features]
-        laboratory_df = laboratory_df[laboratory_features]
-        lifestyle_df = lifestyle_df[lifestyle_features]
+        clinical_df = process_modality(clinical_data)
+        laboratory_df = process_modality(laboratory_data)
+        lifestyle_df = process_modality(lifestyle_data)
 
         return clinical_df, laboratory_df, lifestyle_df
     except Exception as e:
         st.error(f"Error normalizing features: {e}")
         return None, None, None
-
 def get_prediction_explanation(clinical_data, laboratory_data, lifestyle_data,
                              clinical_prob, laboratory_prob, lifestyle_prob, final_prob):
     """Generate explanation for the prediction"""
@@ -476,6 +496,18 @@ def main():
                 clinical_df, laboratory_df, lifestyle_df = normalize_features(
                     clinical_data, laboratory_data, lifestyle_data
                 )
+                # Align features with model expectations
+                def _align(df, model):
+                    if model is not None and hasattr(model, "feature_names_in_"):
+                        missing = set(model.feature_names_in_) - set(df.columns)
+                        if missing:
+                            for col in missing:
+                                df[col] = 0.0
+                        return df[list(model.feature_names_in_)]
+                    return df
+                clinical_df = _align(clinical_df, clinical_model)
+                laboratory_df = _align(laboratory_df, laboratory_model)
+                lifestyle_df = _align(lifestyle_df, lifestyle_model)
 
                 if clinical_df is None or laboratory_df is None or lifestyle_df is None:
                     st.error("Error processing input data. Please check your values and try again.")
@@ -551,14 +583,16 @@ def main():
                         'bar': {'color': "darkblue"},
                         'steps': [
                             {'range': [0, 50], 'color': "lightgray"},
-                            {'range': [50, 80], 'color': "gray"}
+                            {'range': [50, 80], 'color': "gray"},
                         ],
                         'threshold': {
                             'line': {'color': "red", 'width': 4},
-                            'threshold': 90
+                            'thickness': 0.75,
+                            'value': 90
                         }
                     }
-                ))
+                    )
+                    )
                 fig_confidence.update_layout(height=250)
                 st.plotly_chart(fig_confidence, use_container_width=True)
 

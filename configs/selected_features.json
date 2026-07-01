@@ -1,0 +1,30 @@
+{
+  "clinical": [
+    "RIDAGEYR",
+    "RIAGENDR",
+    "BMXHT",
+    "BMXWT",
+    "BMXBMI",
+    "BMXWAIST",
+    "BPXOSY1",
+    "BPXODI1"
+  ],
+  "laboratory": [
+    "LBXGH",
+    "LBXGLU",
+    "LBXTC",
+    "LBDHDD",
+    "LBXTR",
+    "LBDLDL"
+  ],
+  "lifestyle": [
+    "SMQ020",
+    "PAQ605",
+    "PAQ620",
+    "ALQ121",
+    "ALQ130",
+    "SLD012",
+    "DBQ700",
+    "DBQ197"
+  ]
+}

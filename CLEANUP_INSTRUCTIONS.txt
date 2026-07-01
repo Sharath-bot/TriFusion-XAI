@@ -1,0 +1,45 @@
+TRIFUSION-XAI CLEANUP INSTRUCTIONS
+====================================
+
+Execute these commands ONE BY ONE in PowerShell (opened in C:\Users\Lenovo\TriFusion-XAI\).
+
+VERIFY FIRST: Your current directory should be C:\Users\Lenovo\TriFusion-XAI
+You can check by running: pwd
+
+STEP 1: Create backup folder
+$backup = "CLEANUP_BACKUP_" + (Get-Date -Format 'yyyyMMdd_HHmmss'); New-Item -ItemType Directory -Path $backup -Force | Out-Null
+Write-Host "Created backup folder: $backup"
+
+STEP 2: Move duplicate TriFusion-XAI subfolder (if it exists)
+if (Test-Path "TriFusion-XAI\TriFusion-XAI") {
+    Move-Item -Path "TriFusion-XAI\TriFusion-XAI" -Destination $backup -Verbose
+    Write-Host "Moved duplicate TriFusion-XAI folder to backup"
+} else {
+    Write-Host "Duplicate TriFusion-XAI folder not found - skipping"
+}
+
+STEP 3: Move backup files from src directory
+Move-Item -Path "src\config.py.backup", "src\train_baseline.py.backup", "src\train_baseline.py.backup2" -Destination $backup -Verbose
+Write-Host "Moved backup files from src to backup"
+
+STEP 4: Move __pycache__ directories
+Move-Item -Path "src\__pycache__" -Destination $backup -Verbose
+Move-Item -Path "src\data\__pycache__" -Destination $backup -Verbose
+Move-Item -Path "streamlit_app\pages\__pycache__" -Destination $backup -Verbose
+Write-Host "Moved __pycache__ directories to backup"
+
+STEP 5: Verify cleanup results
+Write-Host "`n=== VERIFICATION ==="
+Write-Host "Main directory contents:"
+Get-ChildItem -Directory | Sort-Object Name
+Write-Host "`nBackup folder contents:"
+Get-ChildItem -Path $backup | Sort-Object Name
+
+STEP 6: Verify Streamlit app still works (optional but recommended)
+Write-Host "`nTo test the application, run:"
+Write-Host "streamlit run streamlit_app\app.py"
+Write-Host "Then navigate to http://localhost:8501 and test the 'Predict Diabetes Risk' page"
+
+NOTE: If anything seems wrong after running these commands, you can restore items from the backup folder:
+To restore a specific item: Move-Item -Path "$backup\<item_name>" -Destination . -Verbose
+To restore everything: Move-Item -Path "$backup\*" -Destination . -Verbose
