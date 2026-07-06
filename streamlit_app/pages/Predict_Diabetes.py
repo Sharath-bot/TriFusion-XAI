@@ -1,755 +1,945 @@
+"""
+==========================================================
+TriFusion-XAI
+Predict Diabetes
+Part 1 - Foundation
+==========================================================
+"""
+
 import streamlit as st
 import pandas as pd
-import numpy as np
-import json
-import os
-import joblib
-from PIL import Image
-import base64
-import plotly.express as px
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-import traceback
+from pathlib import Path
 
-# Set page configuration
-st.set_page_config(
-    page_title="Predict Diabetes Risk - TriFusion-XAI",
-    page_icon="🩺",
-    layout="wide",
-    initial_sidebar_state="expanded"
+# ---------------------------------------------------------
+# Backend
+# ---------------------------------------------------------
+
+from utils.predictor import (
+    predict_diabetes
 )
 
-# Define paths
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(os.path.dirname(BASE_DIR))
-MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
-RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
-DATA_DIR = os.path.join(PROJECT_ROOT, "data", "processed")
-
-# Helper functions
-@st.cache_resource
-def load_model(model_path):
-    """Load a trained model from disk"""
-    try:
-        if os.path.exists(model_path):
-            return joblib.load(model_path)
-        else:
-            return None
-    except Exception as e:
-        st.error(f"Error loading model from {model_path}: {e}")
-        return None
-
-@st.cache_data
-def load_json(filepath):
-    """Load JSON file"""
-    try:
-        with open(filepath, 'r') as f:
-            return json.load(f)
-    except Exception as e:
-        st.error(f"Error loading {filepath}: {e}")
-        return {}
-
-def get_model_paths():
-    """Get paths to the pre-trained models"""
-    # Define the splits we want to use (using 80-20 as default)
-    split = "80-20"
-
-    model_paths = {
-        'clinical': os.path.join(MODELS_DIR, "xgboost", "clinical", f"xgboost_{split}.joblib"),
-        'laboratory': os.path.join(MODELS_DIR, "xgboost", "laboratory", f"xgboost_{split}.joblib"),
-        'lifestyle': os.path.join(MODELS_DIR, "xgboost", "lifestyle", f"xgboost_{split}.joblib"),
-        'meta_learner': os.path.join(MODELS_DIR, "fusion", "clinical", f"fusion_{split}.joblib")  # Using clinical fusion as meta-learner
-    }
-
-    return model_paths
-
-def get_feature_names():
-    """Get feature names for each modality"""
-    # These should match the features used during training
-    clinical_features = [
-        'RIDAGEYR', 'RIAGENDR', 'BMXBMI', 'BMXWAIST', 'BPXOSY1', 'BPXODI1'
-    ]
-
-    laboratory_features = [
-        'LBXGH', 'LBXGLU', 'LBDHDD', 'LBXTC', 'LBXTR'
-    ]
-
-    lifestyle_features = [
-        'SMQ020', 'ALQ100', 'PAQ605', 'SLD010', 'DBQ700'
-    ]
-
-    return clinical_features, laboratory_features, lifestyle_features
-
-def normalize_features(clinical_data, laboratory_data, lifestyle_data):
-    """
-    Normalize features using the preprocessing parameters saved from training.
-    This replicates the exact preprocessing steps: imputation, encoding, scaling.
-    Expects input as dictionaries with raw values (using original column names).
-    Returns three DataFrames (clinical, laboratory, lifestyle) each containing
-    the processed features in the correct order and scaling.
-    """
-    import pandas as pd
-    import numpy as np
-    import os
-    import pickle
-    import streamlit as st
-
-    try:
-        # Load preprocessing parameters (cached)
-        @staticmethod
-        def _load_params():
-            pkg_path = os.path.join(os.path.dirname(__file__), '..', '..', 'preprocessing_params.pkl')
-            # Normalize path
-            pkg_path = os.path.normpath(pkg_path)
-            with open(pkg_path, 'rb') as f:
-                return pickle.load(f)
-        # Use a simple closure to cache
-        if not hasattr(normalize_features, "_params"):
-            normalize_features._params = _load_params()
-        params = normalize_features._params
-
-        numeric_cols = params['numeric_cols']
-        categorical_cols = params['categorical_cols']
-        num_impute_mean = params['num_impute_mean']
-        cat_fill_mode = params['cat_fill_mode']
-        label_encoders = params['label_encoders']
-        processed_means = params['processed_means']
-        processed_stds = params['processed_stds']
-        feature_order = params['feature_order']
-
-        # Helper to process a single modality dict
-        def process_modality(raw_dict):
-            # Build a dict for all original columns (numeric + categorical)
-            all_original_cols = list(numeric_cols) + list(categorical_cols)
-            values = {}
-            for col in all_original_cols:
-                if col in raw_dict:
-                    val = raw_dict[col]
-                else:
-                    if col in numeric_cols:
-                        val = num_impute_mean.get(col, 0.0)
-                    else:  # categorical
-                        val = cat_fill_mode.get(col, '')
-                values[col] = val
-            # Create DataFrame with a single row
-            df = pd.DataFrame([values])
-
-            # Ensure categorical columns are object dtype to allow both strings and numbers later
-            for col in categorical_cols:
-                if col in df.columns:
-                    # Convert to object dtype to avoid string dtype issues when assigning integers later
-                    df[col] = df[col].astype(object)
-
-            # Label encode categorical columns using the stored LabelEncoders
-            for col, le in label_encoders.items():
-                if col in df.columns:
-                    try:
-                        # Transform to string then use classes
-                        val_str = str(df.at[0, col])
-                        if val_str in le.classes_:
-                            encoded = le.transform([val_str])[0]
-                        else:
-                            # unseen label: map to most frequent class (index 0)
-                            encoded = 0
-                    except Exception:
-                        encoded = 0
-                    df.at[0, col] = encoded
-
-            # After label encoding, convert categorical columns to int
-            for col in categorical_cols:
-                if col in df.columns:
-                    df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype(int)
-
-            # At this point, df contains all columns (numeric and encoded categorical) with raw processed values
-            # Ensure column order matches the order used during training (feature_order)
-            processed_df = pd.DataFrame(columns=feature_order)
-            for col in feature_order:
-                if col in df.columns:
-                    processed_df.at[0, col] = df.at[0, col]
-                else:
-                    # Column was dropped during training; we need to provide a default value.
-                    # For numeric columns, use impute mean then scaled => after scaling will be (mean - mean)/std = 0
-                    # For categorical columns, after encoding, the mode maps to some integer; we can compute what that would be.
-                    # To keep it simple, we set to 0 which after scaling yields (0 - mean)/std = -mean/std, not zero.
-                    # Better to compute the processed default: For numeric: (impute_mean - mean)/std = 0
-                    # For categorical: need to know what the encoded mode value is, then apply scaling.
-                    # Since we don't have that easily, we can approximate by using 0 and hope it's close?
-                    # Given that dropped columns are rare (only BMIHEAD which is all NaN), we can just set 0.
-                    processed_df.at[0, col] = 0.0
-            # Step: Scale using mean and std
-            for col in feature_order:
-                val = processed_df.at[0, col]
-                mean_val = processed_means.get(col, 0.0)
-                std_val = processed_stds.get(col, 1.0)
-                if std_val == 0:
-                    std_val = 1.0
-                processed_df.at[0, col] = (val - mean_val) / std_val
-            # Ensure all columns are float to avoid object dtype issues with XGBoost
-            processed_df = processed_df.astype(float)
-            return processed_df
-
-        clinical_df = process_modality(clinical_data)
-        laboratory_df = process_modality(laboratory_data)
-        lifestyle_df = process_modality(lifestyle_data)
-
-        return clinical_df, laboratory_df, lifestyle_df
-    except Exception as e:
-        st.error(f"Error normalizing features: {e}")
-        return None, None, None
-def get_prediction_explanation(clinical_data, laboratory_data, lifestyle_data,
-                             clinical_prob, laboratory_prob, lifestyle_prob, final_prob):
-    """Generate explanation for the prediction"""
-    try:
-        explanations = []
-
-        # Feature importance based on modality probabilities
-        modalities = ['Clinical', 'Laboratory', 'Lifestyle']
-        probabilities = [clinical_prob, laboratory_prob, lifestyle_prob]
-
-        # Find the most contributing modality
-        max_idx = np.argmax(probabilities)
-        max_modality = modalities[max_idx]
-        max_prob = probabilities[max_idx]
-
-        explanations.append(f"The {modality.lower()} modality contributed most to the prediction ({max_prob:.1%} risk).")
-
-        # Add risk factor explanations
-        risk_factors = []
-
-        # Clinical risk factors
-        if clinical_data.get('BMI', 0) >= 30:
-            risk_factors.append("Obesity (BMI ≥ 30)")
-        if clinical_data.get('BPXSY1', 0) >= 140 or clinical_data.get('BPXDI1', 0) >= 90:
-            risk_factors.append("High blood pressure (≥140/90 mmHg)")
-        if clinical_data.get('WAIST', 0) >= 102:  # Male cutoff, simplified
-            risk_factors.append("Increased waist circumference")
-        if clinical_data.get('AGE', 0) >= 45:
-            risk_factors.append("Age ≥ 45 years")
-
-        # Laboratory risk factors
-        if laboratory_data.get('LBXGH', 0) >= 5.7:  # HbA1c ≥ 5.7% indicates prediabetes
-            risk_factors.append("Elevated HbA1c (≥5.7%)")
-        if laboratory_data.get('LBXGLU', 0) >= 100:  # Fasting glucose ≥ 100 mg/dL
-            risk_factors.append("Elevated fasting glucose (≥100 mg/dL)")
-        if laboratory_data.get('LBDHDD', 0) < 40:  # Low HDL (male cutoff, simplified)
-            risk_factors.append("Low HDL cholesterol (<40 mg/dL)")
-        if laboratory_data.get('LBXTR', 0) >= 150:  # Elevated triglycerides
-            risk_factors.append("Elevated triglycerides (≥150 mg/dL)")
-
-        # Lifestyle risk factors
-        if lifestyle_data.get('SMQ020', 0) == 1:  # Current smoker
-            risk_factors.append("Current smoking")
-        if lifestyle_data.get('ALQ100', 0) >= 2:  # Moderate/heavy drinker
-            risk_factors.append("Moderate to heavy alcohol consumption")
-        if lifestyle_data.get('PAQ605', 0) == 2:  # No moderate activity
-            risk_factors.append("Low physical activity")
-        if lifestyle_data.get('SLD010', 0) < 6:  # Less than 6 hours sleep
-            risk_factors.append("Insufficient sleep (<6 hours)")
-        if lifestyle_data.get('DBQ700', 0) <= 2:  # Poor diet
-            risk_factors.append("Poor diet quality")
-
-        if risk_factors:
-            explanations.append("Key risk factors identified: " + ", ".join(risk_factors[:3]))  # Limit to top 3
-        else:
-            explanations.append("No major risk factors detected based on standard clinical thresholds.")
-
-        # Overall risk interpretation
-        if final_prob < 0.3:
-            explanations.append("Overall risk is low based on the combined assessment.")
-        elif final_prob < 0.7:
-            explanations.append("Overall risk is moderate based on the combined assessment.")
-        else:
-            explanations.append("Overall risk is high based on the combined assessment.")
-
-        return " ".join(explanations)
-    except Exception as e:
-        return f"Unable to generate detailed explanation: {str(e)}"
-
-def load_shap_image(modality, split="80-20"):
-    """Load SHAP explanation image if available"""
-    try:
-        image_path = os.path.join(RESULTS_DIR, "shap_explanations", modality.lower(),
-                                f"shap_summary_XGBoost_{modality.lower()}_{split}.png")
-        if os.path.exists(image_path):
-            image = Image.open(image_path)
-            return image
-        else:
-            return None
-    except Exception as e:
-        return None
-
-def main():
-    # Header
-    st.title("🩺 Predict Diabetes Risk")
-    st.markdown("""
-    ### Multimodal Diabetes Risk Assessment
-
-    Enter your health information below to get a personalized diabetes risk assessment
-    using our TriFusion-XAI system. The system combines Clinical, Laboratory, and Lifestyle
-    data with explainable AI for accurate risk prediction.
-    """)
-
-    # Load models
-    model_paths = get_model_paths()
-
-    # Load models with error handling
-    clinical_model = load_model(model_paths['clinical'])
-    laboratory_model = load_model(model_paths['laboratory'])
-    lifestyle_model = load_model(model_paths['lifestyle'])
-    meta_learner = load_model(model_paths['meta_learner'])
-
-    # Check if models loaded successfully
-    models_loaded = all([clinical_model is not None, laboratory_model is not None,
-                         lifestyle_model is not None, meta_learner is not None])
-
-    if not models_loaded:
-        st.warning("""
-        ⚠️ Some model files could not be loaded. Prediction functionality may be limited.
-        Please ensure all model files are available in the models/ directory.
-        """)
-
-        # Show which models failed to load
-        if clinical_model is None:
-            st.error("❌ Clinical XGBoost model not found")
-        if laboratory_model is None:
-            st.error("❌ Laboratory XGBoost model not found")
-        if lifestyle_model is None:
-            st.error("❌ Lifestyle XGBoost model not found")
-        if meta_learner is None:
-            st.error("❌ Meta-learner model not found")
-
-    # Create input form
-    with st.form("prediction_form"):
-        # Create tabs for different modalities
-        tab1, tab2, tab3 = st.tabs(["🏥 Clinical", "🔬 Laboratory", "🏃‍♂️ Lifestyle"])
-
-        # Initialize dictionaries to store input values
-        clinical_data = {}
-        laboratory_data = {}
-        lifestyle_data = {}
-
-        # Validation flags
-        clinical_valid = True
-        laboratory_valid = True
-        lifestyle_valid = True
-
-        validation_errors = []
-
-        # Clinical Tab
-        with tab1:
-            st.subheader("Clinical Information")
-
-            col1, col2 = st.columns(2)
-
-            with col1:
-                age = st.number_input("Age (years)", min_value=18, max_value=100, value=45, help="Age in years")
-                clinical_data['RIDAGEYR'] = age
-                # Age validation - reasonable range for NHANES adult participants
-                if age < 18 or age > 85:
-                    clinical_valid = False
-                    validation_errors.append("Age should be between 18 and 85 years")
-
-                sex = st.selectbox("Sex", options=[0, 1], format_func=lambda x: "Female" if x == 0 else "Male",
-                                 help="Biological sex (0 = Female, 1 = Male)")
-                clinical_data['RIAGENDR'] = sex
-
-                bmi = st.number_input("BMI (Body Mass Index)", min_value=15.0, max_value=50.0, value=25.0, step=0.1,
-                                    help="Body Mass Index (weight in kg/(height in m)^2)")
-                clinical_data['BMXBMI'] = bmi
-                if bmi < 15 or bmi > 50:
-                    clinical_valid = False
-                    validation_errors.append("BMI should be between 15 and 50")
-
-                waist = st.number_input("Waist Circumference (cm)", min_value=50, max_value=200, value=80,
-                                      help="Waist circumference in centimeters")
-                clinical_data['BMXWAIST'] = waist
-                if waist < 50 or waist > 200:
-                    clinical_valid = False
-                    validation_errors.append("Waist circumference should be between 50 and 200 cm")
-
-            with col2:
-                systolic_bp = st.number_input("Systolic BP (mmHg)", min_value=80, max_value=200, value=120,
-                                            help="Systolic blood pressure in mmHg")
-                clinical_data['BPXOSY1'] = systolic_bp  # Note: Using BPXOSY1 (observed) not BPXSY1
-                if systolic_bp < 80 or systolic_bp > 200:
-                    clinical_valid = False
-                    validation_errors.append("Systolic blood pressure should be between 80 and 200 mmHg")
-
-                diastolic_bp = st.number_input("Diastolic BP (mmHg)", min_value=40, max_value=120, value=80,
-                                             help="Diastolic blood pressure in mmHg")
-                clinical_data['BPXODI1'] = diastolic_bp  # Using BPXODI1 (observed) not BPXDI1
-                if diastolic_bp < 40 or diastolic_bp > 120:
-                    clinical_valid = False
-                    validation_errors.append("Diastolic blood pressure should be between 40 and 120 mmHg")
-
-                # Validate BP relationship
-                if systolic_bp < diastolic_bp:
-                    clinical_valid = False
-                    validation_errors.append("Systolic blood pressure should be higher than diastolic")
-
-        # Laboratory Tab
-        with tab2:
-            st.subheader("Laboratory Results")
-
-            col1, col2 = st.columns(2)
-
-            with col1:
-                hba1c = st.number_input("HbA1c (%)", min_value=3.0, max_value=15.0, value=5.5, step=0.1,
-                                      help="Glycated hemoglobin percentage")
-                laboratory_data['LBXGH'] = hba1c
-                if hba1c < 3.0 or hba1c > 15.0:
-                    laboratory_valid = False
-                    validation_errors.append("HbA1c should be between 3.0 and 15.0%")
-
-                fasting_glucose = st.number_input("Fasting Glucose (mg/dL)", min_value=50, max_value=400, value=90,
-                                                help="Fasting blood glucose level in mg/dL")
-                laboratory_data['LBXGLU'] = fasting_glucose
-                if fasting_glucose < 50 or fasting_glucose > 400:
-                    laboratory_valid = False
-                    validation_errors.append("Fasting glucose should be between 50 and 400 mg/dL")
-
-                hdl_cholesterol = st.number_input("HDL Cholesterol (mg/dL)", min_value=20, max_value=100, value=50,
-                                                help="High-density lipoprotein cholesterol in mg/dL")
-                laboratory_data['LBDHDD'] = hdl_cholesterol
-                if hdl_cholesterol < 20 or hdl_cholesterol > 100:
-                    laboratory_valid = False
-                    validation_errors.append("HDL cholesterol should be between 20 and 100 mg/dL")
-
-            with col2:
-                total_cholesterol = st.number_input("Total Cholesterol (mg/dL)", min_value=100, max_value=400, value=180,
-                                                  help="Total cholesterol in mg/dL")
-                laboratory_data['LBXTC'] = total_cholesterol
-                if total_cholesterol < 100 or total_cholesterol > 400:
-                    laboratory_valid = False
-                    validation_errors.append("Total cholesterol should be between 100 and 400 mg/dL")
-
-                triglycerides = st.number_input("Triglycerides (mg/dL)", min_value=50, max_value=500, value=120,
-                                              help="Triglyceride level in mg/dL")
-                laboratory_data['LBXTR'] = triglycerides
-                if triglycerides < 50 or triglycerides > 500:
-                    laboratory_valid = False
-                    validation_errors.append("Triglycerides should be between 50 and 500 mg/dL")
-
-                # Validate lipid ratios
-                if hdl_cholesterol > 0 and total_cholesterol / hdl_cholesterol > 10:
-                    laboratory_valid = False
-                    validation_errors.append("Total cholesterol to HDL ratio seems unusually high")
-
-        # Lifestyle Tab
-        with tab3:
-            st.subheader("Lifestyle Factors")
-
-            col1, col2 = st.columns(2)
-
-            with col1:
-                smoking = st.selectbox("Smoking Status",
-                                     options=[0, 1, 2],
-                                     format_func=lambda x: ["Never smoked", "Former smoker", "Current smoker"][x],
-                                     help="Smoking status")
-                lifestyle_data['SMQ020'] = 1 if smoking == 2 else 0  # 1 for current smoker, 0 otherwise
-
-                alcohol = st.selectbox("Alcohol Consumption",
-                                     options=[0, 1, 2, 3],
-                                     format_func=lambda x: ["Never", "Former drinker", "Light to moderate", "Heavy drinker"][x],
-                                     help="Alcohol consumption level")
-                lifestyle_data['ALQ100'] = alcohol
-
-                physical_activity = st.selectbox("Physical Activity Level",
-                                               options=[0, 1, 2],
-                                               format_func=lambda x: ["No moderate activity", "Some moderate activity", "Meets recommendations"][x],
-                                               help="Level of moderate physical activity")
-                lifestyle_data['PAQ605'] = physical_activity
-
-            with col2:
-                sleep = st.number_input("Sleep Duration (hours/night)", min_value=3, max_value=12, value=7,
-                                      help="Average hours of sleep per night")
-                lifestyle_data['SLD010'] = sleep
-                if sleep < 3 or sleep > 12:
-                    lifestyle_valid = False
-                    validation_errors.append("Sleep duration should be between 3 and 12 hours")
-
-                diet_score = st.number_input("Diet Quality Score (0-10)", min_value=0, max_value=10, value=5,
-                                           help="Overall diet quality score (0 = poor, 10 = excellent)")
-                lifestyle_data['DBQ700'] = diet_score
-                if diet_score < 0 or diet_score > 10:
-                    lifestyle_valid = False
-                    validation_errors.append("Diet score should be between 0 and 10")
-
-        # Display validation errors
-        if validation_errors:
-            st.error("Please correct the following errors:")
-            for error in validation_errors:
-                st.error(f"• {error}")
-
-        # Predict button
-        predict_button = st.form_submit_button(
-            "🔍 Predict Diabetes Risk",
-            disabled=not (clinical_valid and laboratory_valid and lifestyle_valid and models_loaded),
-            help="Click to generate your diabetes risk prediction"
+from utils.helpers import (
+    probability_to_percent,
+    risk_level
+)
+
+# ---------------------------------------------------------
+# Page Configuration
+# ---------------------------------------------------------
+
+st.set_page_config(
+    page_title="Diabetes Screening",
+    page_icon="🩺",
+    layout="wide"
+)
+
+# ---------------------------------------------------------
+# CSS
+# ---------------------------------------------------------
+#----------------------------------------------------------
+# Prediction Page Background
+# -------------------------------------------------------
+css_path = (
+    Path(__file__).parents[1]
+    / "assets"
+    / "style.css"
+)
+
+
+
+if css_path.exists():
+    with open(css_path) as f:
+        st.markdown(
+            f"<style>{f.read()}</style>",
+            unsafe_allow_html=True
         )
 
-    # Process prediction when button is clicked
-    if predict_button and models_loaded and clinical_valid and laboratory_valid and lifestyle_valid:
-        with st.spinner("Analyzing your health data and generating risk assessment..."):
-            try:
-                # Normalize inputs using population parameters
-                clinical_df, laboratory_df, lifestyle_df = normalize_features(
-                    clinical_data, laboratory_data, lifestyle_data
-                )
-                # Align features with model expectations
-                def _align(df, model):
-                    if model is not None and hasattr(model, "feature_names_in_"):
-                        missing = set(model.feature_names_in_) - set(df.columns)
-                        if missing:
-                            for col in missing:
-                                df[col] = 0.0
-                        return df[list(model.feature_names_in_)]
-                    return df
-                clinical_df = _align(clinical_df, clinical_model)
-                laboratory_df = _align(laboratory_df, laboratory_model)
-                lifestyle_df = _align(lifestyle_df, lifestyle_model)
 
-                if clinical_df is None or laboratory_df is None or lifestyle_df is None:
-                    st.error("Error processing input data. Please check your values and try again.")
-                    return
+@st.cache_data
+def load_v2_shap_importance():
+    shap_dir = (
+        Path(__file__).resolve().parents[2]
+        / "results"
+        / "deployment_v2"
+        / "shap"
+    )
+    data = {}
+    for modality in ["clinical", "laboratory", "lifestyle"]:
+        path = shap_dir / f"{modality}_feature_importance.csv"
+        if path.exists():
+            df = pd.read_csv(path)
+            data[modality] = df.rename(
+                columns={
+                    "feature": "Feature",
+                    "mean_abs_shap": "Mean |SHAP|"
+                }
+            )
+        else:
+            data[modality] = pd.DataFrame()
+    return data
 
-                # Get modality-specific predictions
-                clinical_prob = clinical_model.predict_proba(clinical_df)[0][1] if clinical_model else 0.0
-                laboratory_prob = laboratory_model.predict_proba(laboratory_df)[0][1] if laboratory_model else 0.0
-                lifestyle_prob = lifestyle_model.predict_proba(lifestyle_df)[0][1] if lifestyle_model else 0.0
+# ---------------------------------------------------------
+# Session State
+# ---------------------------------------------------------
 
-                # Combine predictions using meta-learner
-                # Create feature vector from modality probabilities
-                meta_features = np.array([[clinical_prob, laboratory_prob, lifestyle_prob]])
-                final_prob = meta_learner.predict_proba(meta_features)[0][1] if meta_learner else (
-                    # Fallback: simple average if meta-learner not available
-                    (clinical_prob + laboratory_prob + lifestyle_prob) / 3
-                )
+defaults = {
+    "prediction_complete": False,
+    "prediction_results": None,
+    "current_step": 1
+}
 
-                # Determine risk category
-                if final_prob < 0.3:
-                    risk_category = "Low Risk"
-                    risk_color = "green"
-                elif final_prob < 0.7:
-                    risk_category = "Moderate Risk"
-                    risk_color = "orange"
-                else:
-                    risk_category = "High Risk"
-                    risk_color = "red"
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
-                # Determine prediction (threshold at 0.5)
-                prediction = "Positive" if final_prob >= 0.5 else "Negative"
+# ---------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------
 
-                # Calculate confidence (distance from decision boundary)
-                confidence = abs(final_prob - 0.5) * 2  # Scale to 0-1 range
+with st.sidebar:
 
-                # Display results
-                st.success("✅ Prediction Complete!")
+    st.markdown("## 🩺 TriFusion-XAI")
 
-                # Results columns
-                col1, col2, col3 = st.columns(3)
+    st.caption(
+        "Clinical screening decision-support prototype"
+    )
 
-                with col1:
-                    st.metric(
-                        label="Diabetes Risk Probability",
-                        value=f"{final_prob:.1%}",
-                        help="Probability of having diabetes based on all available data"
-                    )
+    st.divider()
 
-                with col2:
-                    st.metric(
-                        label="Prediction",
-                        value=prediction,
-                        delta="High Risk" if prediction == "Positive" else "Low Risk",
-                        delta_color="inverse" if prediction == "Positive" else "normal"
-                    )
+    st.success("Clinical model")
 
-                with col3:
-                    st.metric(
-                        label="Risk Category",
-                        value=risk_category,
-                        help="Risk category based on probability thresholds"
-                    )
+    st.success("Laboratory model")
 
-                # Confidence meter
-                st.subheader("Prediction Confidence")
-                fig_confidence = go.Figure(go.Indicator(
-                    mode = "gauge+number",
-                    value = confidence * 100,
-                    domain = {'x': [0, 1], 'y': [0, 1]},
-                    title = {'text': "Confidence Score"},
-                    gauge = {
-                        'axis': {'range': [None, 100]},
-                        'bar': {'color': "darkblue"},
-                        'steps': [
-                            {'range': [0, 50], 'color': "lightgray"},
-                            {'range': [50, 80], 'color': "gray"},
-                        ],
-                        'threshold': {
-                            'line': {'color': "red", 'width': 4},
-                            'thickness': 0.75,
-                            'value': 90
-                        }
+    st.success("Lifestyle model")
+
+    st.success("Fusion model")
+
+    st.success("Explainability")
+
+    st.divider()
+
+    st.markdown(
+        """
+### Screening Workflow
+
+Clinical
+
+⬇
+
+Laboratory
+
+⬇
+
+Lifestyle
+
+⬇
+
+Late Fusion
+
+⬇
+
+Risk Assessment
+"""
+    )
+
+# ---------------------------------------------------------
+# Header
+# ---------------------------------------------------------
+
+st.markdown(
+"""
+<div class="hero">
+
+<h1>Clinical Diabetes Risk Screening</h1>
+
+<h3>
+
+Decision-support estimate using clinical, laboratory, and lifestyle information
+
+</h3>
+
+<p>
+
+TriFusion-XAI estimates Type 2 Diabetes risk for research and educational screening support.
+This result is not a medical diagnosis and should be confirmed by a licensed clinician.
+
+</p>
+
+</div>
+
+""",
+unsafe_allow_html=True
+)
+
+# ---------------------------------------------------------
+# Progress
+# ---------------------------------------------------------
+
+c1, c2, c3, c4 = st.columns(4)
+
+with c1:
+    st.success("① Clinical")
+
+with c2:
+    st.info("② Laboratory")
+
+with c3:
+    st.info("③ Lifestyle")
+
+with c4:
+    st.info("④ Assessment")
+
+st.write("")
+
+progress = st.progress(25)
+
+st.caption("Step 1 of 4")
+
+st.divider()
+
+# ---------------------------------------------------------
+# Helper Dictionaries
+# ---------------------------------------------------------
+
+gender_map = {
+    "Male": 1,
+    "Female": 2
+}
+
+yes_no = {
+    "Yes": 1,
+    "No": 2
+}
+
+diet_map = {
+    "Excellent": 1,
+    "Very good": 2,
+    "Good": 3,
+    "Fair": 4,
+    "Poor": 5
+}
+
+alcohol_frequency_map = {
+    "Never in the last year": 0,
+    "Every day": 1,
+    "Nearly every day": 2,
+    "3 to 4 times a week": 3,
+    "2 times a week": 4,
+    "Once a week": 5,
+    "2 to 3 times a month": 6,
+    "Once a month": 7,
+    "7 to 11 times in the last year": 8,
+    "3 to 6 times in the last year": 9,
+    "1 to 2 times in the last year": 10
+}
+
+milk_frequency_map = {
+    "Never": 0,
+    "Rarely - less than once a week": 1,
+    "Sometimes - once a week or more, but less than once a day": 2,
+    "Often - once a day or more": 3,
+    "Varied": 4
+}
+
+# ---------------------------------------------------------
+# Clinical Information
+# ---------------------------------------------------------
+
+st.markdown("## 🏥 Patient Information")
+
+left, right = st.columns(2)
+
+with left:
+
+    age = st.number_input(
+        "Age (Years)",
+        18,
+        100,
+        35
+    )
+
+    gender = st.selectbox(
+        "Gender",
+        ["Male", "Female"]
+    )
+
+    height = st.number_input(
+        "Height (cm)",
+        120.0,
+        230.0,
+        170.0
+    )
+
+    weight = st.number_input(
+        "Weight (kg)",
+        30.0,
+        250.0,
+        70.0
+    )
+
+with right:
+
+    bmi = weight / ((height / 100) ** 2)
+
+    st.metric(
+        "Calculated BMI",
+        f"{bmi:.2f}"
+    )
+
+    waist = st.number_input(
+        "Waist Circumference (cm)",
+        40.0,
+        180.0,
+        85.0
+    )
+
+    systolic = st.number_input(
+        "Systolic Blood Pressure",
+        70,
+        240,
+        120
+    )
+
+    diastolic = st.number_input(
+        "Diastolic Blood Pressure",
+        40,
+        150,
+        80
+    )
+
+# ---------------------------------------------------------
+# BMI Status
+# ---------------------------------------------------------
+
+if bmi < 18.5:
+
+    st.info("BMI Status : Underweight")
+
+elif bmi < 25:
+
+    st.success("BMI Status : Normal")
+
+elif bmi < 30:
+
+    st.warning("BMI Status : Overweight")
+
+else:
+
+    st.error("BMI Status : Obese")
+
+# ---------------------------------------------------------
+# Blood Pressure Status
+# ---------------------------------------------------------
+
+if systolic < 120 and diastolic < 80:
+
+    st.success("Blood Pressure : Normal")
+
+elif systolic < 130:
+
+    st.warning("Blood Pressure : Elevated")
+
+elif systolic < 140:
+
+    st.warning("Blood Pressure : Hypertension Stage 1")
+
+else:
+
+    st.error("Blood Pressure : Hypertension Stage 2")
+
+st.divider()
+
+# ==========================================================
+# Laboratory Information
+# ==========================================================
+
+st.markdown("## 🧪 Laboratory Investigation")
+
+lab1, lab2 = st.columns(2)
+
+with lab1:
+
+    hba1c = st.number_input(
+        "HbA1c (%)",
+        min_value=3.0,
+        max_value=18.0,
+        value=5.6,
+        step=0.1
+    )
+
+    glucose = st.number_input(
+        "Fasting Glucose (mg/dL)",
+        min_value=40.0,
+        max_value=400.0,
+        value=95.0
+    )
+
+    cholesterol = st.number_input(
+        "Total Cholesterol (mg/dL)",
+        min_value=50.0,
+        max_value=500.0,
+        value=180.0
+    )
+
+with lab2:
+
+    hdl = st.number_input(
+        "HDL Cholesterol (mg/dL)",
+        min_value=10.0,
+        max_value=120.0,
+        value=50.0
+    )
+
+    triglycerides = st.number_input(
+        "Triglycerides (mg/dL)",
+        min_value=20.0,
+        max_value=1000.0,
+        value=150.0
+    )
+
+    ldl = st.number_input(
+        "LDL Cholesterol (mg/dL)",
+        min_value=20.0,
+        max_value=350.0,
+        value=100.0
+    )
+
+st.info(
+"""
+Reference Values
+
+• HbA1c < 5.7 %
+
+• Glucose < 100 mg/dL
+
+• Total Cholesterol < 200 mg/dL
+
+• HDL > 40 mg/dL
+
+• LDL < 100 mg/dL
+
+• Triglycerides < 150 mg/dL
+"""
+)
+
+st.divider()
+
+# ==========================================================
+# Lifestyle Information
+# ==========================================================
+
+st.markdown("## 🏃 Lifestyle Assessment")
+
+life1, life2 = st.columns(2)
+
+with life1:
+
+    smoking = st.radio(
+        "Smoked at least 100 cigarettes in life",
+        ["No", "Yes"],
+        horizontal=True
+    )
+
+    vigorous_work = st.radio(
+        "Vigorous work activity for at least 10 minutes",
+        ["No", "Yes"],
+        horizontal=True
+    )
+
+    moderate_work = st.radio(
+        "Moderate work activity for at least 10 minutes",
+        ["Yes", "No"],
+        horizontal=True
+    )
+
+    sleep_hours = st.slider(
+        "Sleep Duration (hours)",
+        2,
+        12,
+        7
+    )
+
+with life2:
+
+    alcohol_frequency = st.selectbox(
+        "Alcohol frequency in the past 12 months",
+        list(alcohol_frequency_map.keys()),
+        index=10
+    )
+
+    alcohol_drinks = st.number_input(
+        "Average alcoholic drinks per drinking day",
+        1,
+        15,
+        1
+    )
+
+    healthy_diet = st.selectbox(
+        "Overall diet health",
+        options=[
+            "Excellent",
+            "Very good",
+            "Good",
+            "Fair",
+            "Poor"
+        ],
+        index=2
+    )
+
+    milk_frequency = st.selectbox(
+        "Milk product consumption in the past 30 days",
+        list(milk_frequency_map.keys()),
+        index=2
+    )
+
+st.divider()
+
+# ==========================================================
+# Prepare Input Dictionary
+# ==========================================================
+
+user_inputs = {
+
+    # Clinical
+
+    "RIDAGEYR": age,
+
+    "RIAGENDR": gender_map[gender],
+
+    "BMXHT": height,
+
+    "BMXWT": weight,
+
+    "BMXBMI": bmi,
+
+    "BMXWAIST": waist,
+
+    "BPXOSY1": systolic,
+
+    "BPXODI1": diastolic,
+
+    # Laboratory
+
+    "LBXGH": hba1c,
+
+    "LBXGLU": glucose,
+
+    "LBXTC": cholesterol,
+
+    "LBDHDD": hdl,
+
+    "LBXTR": triglycerides,
+
+    "LBDLDL": ldl,
+
+    # Lifestyle
+
+    "SMQ020": yes_no[smoking],
+
+    "PAQ605": yes_no[vigorous_work],
+
+    "PAQ620": yes_no[moderate_work],
+
+    "ALQ121": alcohol_frequency_map[alcohol_frequency],
+
+    "ALQ130": None if alcohol_frequency_map[alcohol_frequency] == 0 else alcohol_drinks,
+
+    "SLD012": sleep_hours,
+
+    "DBQ700": diet_map[healthy_diet],
+
+    "DBQ197": milk_frequency_map[milk_frequency]
+
+}
+
+# ==========================================================
+# Prediction Section
+# ==========================================================
+
+st.markdown("## Clinical Risk Assessment")
+
+predict = st.button(
+    "Assess Diabetes Risk",
+    width="stretch"
+)
+
+if predict:
+
+    progress = st.progress(0)
+
+    status = st.empty()
+
+    status.info("Applying saved preprocessing and loading the clinical model...")
+
+    progress.progress(20)
+
+    status.info("Loading the laboratory model...")
+
+    progress.progress(40)
+
+    status.info("Loading the lifestyle model...")
+
+    progress.progress(60)
+
+    status.info("Combining model signals with late fusion...")
+
+    progress.progress(80)
+
+    results = predict_diabetes(
+        user_inputs
+    )
+
+    progress.progress(100)
+
+    status.success(
+        "Assessment completed successfully"
+    )
+
+    st.session_state.prediction_results = results
+
+    st.session_state.prediction_complete = True
+
+st.divider()
+# ==========================================================
+# Results Dashboard
+# ==========================================================
+
+if st.session_state.prediction_complete:
+
+    results = st.session_state.prediction_results
+
+    clinical_prob = results["clinical_probability"]
+    laboratory_prob = results["laboratory_probability"]
+    lifestyle_prob = results["lifestyle_probability"]
+
+    final_prob = results["final_probability"]
+    prediction = results["prediction"]
+    model_risk = results.get("model_risk_level", risk_level(final_prob).replace("🟢 ", "").replace("🟠 ", "").replace("🔴 ", ""))
+    combined_risk = results.get("combined_risk_level", model_risk)
+    guardrail = results.get("lab_guardrail", {"level": "Low", "reasons": []})
+
+    st.markdown("---")
+
+    st.markdown(
+        """
+# Screening Assessment
+"""
+    )
+
+    # ----------------------------------------------------------
+    # Probability Cards
+    # ----------------------------------------------------------
+
+    c1, c2, c3 = st.columns(3)
+
+    with c1:
+
+        st.metric(
+            "Clinical Signal",
+            f"{probability_to_percent(clinical_prob)} %"
+        )
+
+        st.progress(float(clinical_prob))
+
+    with c2:
+
+        st.metric(
+            "Laboratory Signal",
+            f"{probability_to_percent(laboratory_prob)} %"
+        )
+
+        st.progress(float(laboratory_prob))
+
+    with c3:
+
+        st.metric(
+            "Lifestyle Signal",
+            f"{probability_to_percent(lifestyle_prob)} %"
+        )
+
+        st.progress(float(lifestyle_prob))
+
+    st.markdown("---")
+
+    # ----------------------------------------------------------
+    # Gauge Chart
+    # ----------------------------------------------------------
+
+    gauge = go.Figure(
+        go.Indicator(
+
+            mode="gauge+number",
+
+            value=probability_to_percent(final_prob),
+
+            number={"suffix":" %"},
+
+                title={"text":"Model-Estimated Diabetes Probability"},
+
+            gauge={
+
+                "axis":{"range":[0,100]},
+
+                "bar":{"color":"royalblue"},
+
+                "steps":[
+
+                    {
+
+                        "range":[0,30],
+
+                        "color":"#16a34a"
+
+                    },
+
+                    {
+
+                        "range":[30,70],
+
+                        "color":"#f59e0b"
+
+                    },
+
+                    {
+
+                        "range":[70,100],
+
+                        "color":"#dc2626"
+
                     }
-                    )
-                    )
-                fig_confidence.update_layout(height=250)
-                st.plotly_chart(fig_confidence, use_container_width=True)
 
-                # Modality contributions
-                st.subheader("Modality Contributions")
-                col1, col2, col3 = st.columns(3)
+                ]
 
-                with col1:
-                    st.metric("Clinical Model", f"{clinical_prob:.1%}")
-                with col2:
-                    st.metric("Laboratory Model", f"{laboratory_prob:.1%}")
-                with col3:
-                    st.metric("Lifestyle Model", f"{lifestyle_prob:.1%}")
+            }
 
-                # Create a bar chart for modality contributions
-                fig_modalities = go.Figure(data=[
-                    go.Bar(name='Modality Contribution',
-                          x=['Clinical', 'Laboratory', 'Lifestyle'],
-                          y=[clinical_prob, laboratory_prob, lifestyle_prob],
-                          marker_color=['blue', 'green', 'orange'])
-                ])
-                fig_modalities.update_layout(
-                    title="Modality-Specific Risk Contributions",
-                    yaxis_title="Probability",
-                    yaxis_range=[0, 1]
+        )
+
+    )
+
+    gauge.update_layout(
+        height=380,
+        margin=dict(l=20,r=20,t=40,b=20)
+    )
+
+    left,right = st.columns([2,1])
+
+    with left:
+
+        st.plotly_chart(
+            gauge,
+            width="stretch"
+        )
+
+    with right:
+
+        if combined_risk == "Low":
+
+            st.success("Overall Screening Label: Low")
+
+        elif combined_risk == "Moderate":
+
+            st.warning("Overall Screening Label: Moderate")
+
+        else:
+
+            st.error("Overall Screening Label: High")
+
+        st.metric(
+            "Estimated Probability",
+            f"{probability_to_percent(final_prob)} %"
+        )
+
+        st.metric(
+            "Model Risk Label",
+            model_risk
+        )
+
+        st.metric(
+            "Screening Classification",
+            "Diabetes likely" if prediction==1 else "Diabetes not indicated"
+        )
+
+    if guardrail.get("reasons"):
+
+        st.warning(
+            "Clinical lab threshold flag: "
+            + " ".join(guardrail["reasons"])
+            + " The overall screening label is elevated for safety; confirm with a licensed clinician."
+        )
+
+    st.markdown("---")
+
+    # ----------------------------------------------------------
+    # Recommendation
+    # ----------------------------------------------------------
+
+    st.subheader("Suggested Clinical Follow-up")
+
+    if combined_risk == "Low":
+
+        st.success(
+            """
+### Low Risk
+
+- Continue routine preventive care.
+
+- Maintain regular physical activity and a balanced diet.
+
+- Repeat diabetes screening according to clinician guidance.
+"""
+        )
+
+    elif combined_risk == "Moderate":
+
+        st.warning(
+            """
+### Moderate Risk
+
+- Schedule follow-up screening with a clinician.
+
+- Review diet, activity, weight, and cardiometabolic risk factors.
+
+- Consider repeat HbA1c or fasting glucose testing if clinically appropriate.
+
+- Monitor glucose trends if advised by a healthcare professional.
+"""
+        )
+
+    else:
+
+        st.error(
+            """
+### High Risk
+
+- Arrange prompt clinical review and confirmatory testing.
+
+- Review HbA1c and fasting glucose with a licensed clinician.
+
+- Discuss individualized lifestyle and treatment planning.
+
+- Continue monitoring only under appropriate medical guidance.
+"""
+        )
+
+    st.markdown("---")
+
+    # ----------------------------------------------------------
+    # Summary
+    # ----------------------------------------------------------
+
+    st.subheader("Assessment Summary")
+
+    summary = pd.DataFrame({
+
+        "Model":[
+
+            "Clinical",
+
+            "Laboratory",
+
+            "Lifestyle",
+
+            "Late Fusion"
+
+        ],
+
+        "Value":[
+
+            f"{probability_to_percent(clinical_prob)} %",
+
+            f"{probability_to_percent(laboratory_prob)} %",
+
+            f"{probability_to_percent(lifestyle_prob)} %",
+
+            f"{probability_to_percent(final_prob)} %"
+
+        ]
+
+    })
+
+    summary.loc[len(summary)] = [
+        "Display Risk Label",
+        combined_risk
+    ]
+
+    st.dataframe(
+        summary,
+        width="stretch",
+        hide_index=True
+    )
+
+    csv = summary.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+
+        "Download Assessment Summary",
+
+        csv,
+
+        "prediction_summary.csv",
+
+        "text/csv"
+
+    )
+
+    st.markdown("---")
+
+    # ----------------------------------------------------------
+    # Explainability
+    # ----------------------------------------------------------
+
+    with st.expander("Model Explanation: SHAP Feature Importance", expanded=True):
+
+        shap_data = load_v2_shap_importance()
+        tab1, tab2, tab3 = st.tabs(["Clinical", "Laboratory", "Lifestyle"])
+
+        with tab1:
+            clinical_shap = shap_data["clinical"]
+            if clinical_shap.empty:
+                st.info("Clinical SHAP results are not available yet.")
+            else:
+                st.dataframe(
+                    clinical_shap.head(8),
+                    width="stretch",
+                    hide_index=True
                 )
-                st.plotly_chart(fig_modalities, use_container_width=True)
 
-                # Explainability section
-                st.subheader("🔍 Explainability Analysis")
-
-                # Generate explanation
-                explanation = get_prediction_explanation(
-                    clinical_data, laboratory_data, lifestyle_data,
-                    clinical_prob, laboratory_prob, lifestyle_prob, final_prob
+        with tab2:
+            laboratory_shap = shap_data["laboratory"]
+            if laboratory_shap.empty:
+                st.info("Laboratory SHAP results are not available yet.")
+            else:
+                st.dataframe(
+                    laboratory_shap.head(6),
+                    width="stretch",
+                    hide_index=True
                 )
-                st.info(explanation)
 
-                # Feature importance (if SHAP available)
-                st.write("**Feature Importance Analysis**")
+        with tab3:
+            lifestyle_shap = shap_data["lifestyle"]
+            if lifestyle_shap.empty:
+                st.info("Lifestyle SHAP results are not available yet.")
+            else:
+                st.dataframe(
+                    lifestyle_shap.head(8),
+                    width="stretch",
+                    hide_index=True
+                )
 
-                # Try to load SHAP images for each modality
-                tab_shap1, tab_shap2, tab_shap3 = st.tabs(["Clinical SHAP", "Laboratory SHAP", "Lifestyle SHAP"])
+    with st.expander("🧪 Model-Ready Scaled Inputs"):
 
-                with tab_shap1:
-                    shap_img_clinical = load_shap_image("Clinical")
-                    if shap_img_clinical:
-                        st.image(shap_img_clinical, caption="SHAP Summary Plot - Clinical Model", use_column_width=True)
-                    else:
-                        st.info("SHAP visualization not available for clinical model")
+        processed_inputs = results.get("processed_inputs", {})
 
-                with tab_shap2:
-                    shap_img_lab = load_shap_image("Laboratory")
-                    if shap_img_lab:
-                        st.image(shap_img_lab, caption="SHAP Summary Plot - Laboratory Model", use_column_width=True)
-                    else:
-                        st.info("SHAP visualization not available for laboratory model")
+        st.caption(
+            "These are the exact values sent to the v2 XGBoost models after saved training imputers and MinMax scalers are applied."
+        )
 
-                with tab_shap3:
-                    shap_img_lifestyle = load_shap_image("Lifestyle")
-                    if shap_img_lifestyle:
-                        st.image(shap_img_lifestyle, caption="SHAP Summary Plot - Lifestyle Model", use_column_width=True)
-                    else:
-                        st.info("SHAP visualization not available for lifestyle model")
-
-                # Detailed feature contributions
-                with st.expander("View Detailed Feature Contributions"):
-                    st.write("### Top Contributing Factors")
-
-                    # Create a simple feature importance display based on clinical thresholds
-                    contributions = []
-
-                    # Clinical factors
-                    if clinical_data.get('BMI', 0) >= 30:
-                        contributions.append(("High BMI (≥30)", 0.2))
-                    if clinical_data.get('AGE', 0) >= 45:
-                        contributions.append(("Age ≥ 45 years", 0.15))
-                    if clinical_data.get('BPXSY1', 0) >= 140 or clinical_data.get('BPXDI1', 0) >= 90:
-                        contributions.append(("High Blood Pressure (≥140/90)", 0.18))
-                    if clinical_data.get('WAIST', 0) >= 102:
-                        contributions.append(("Increased Waist Circumference", 0.12))
-
-                    # Laboratory factors
-                    if laboratory_data.get('LBXGH', 0) >= 5.7:
-                        contributions.append(("Elevated HbA1c (≥5.7%)", 0.25))
-                    if laboratory_data.get('LBXGLU', 0) >= 100:
-                        contributions.append(("Elevated Fasting Glucose (≥100 mg/dL)", 0.2))
-                    if laboratory_data.get('LBDHDD', 0) < 40:
-                        contributions.append(("Low HDL Cholesterol (<40 mg/dL)", 0.15))
-                    if laboratory_data.get('LBXTR', 0) >= 150:
-                        contributions.append(("Elevated Triglycerides (≥150 mg/dL)", 0.12))
-
-                    # Lifestyle factors
-                    if lifestyle_data.get('SMQ020', 0) == 1:
-                        contributions.append(("Current Smoking", 0.18))
-                    if lifestyle_data.get('PAQ605', 0) == 2:
-                        contributions.append(("Low Physical Activity", 0.12))
-                    if lifestyle_data.get('SLD010', 0) < 6:
-                        contributions.append(("Insufficient Sleep (<6 hours)", 0.1))
-                    if lifestyle_data.get('DBQ700', 0) <= 2:
-                        contributions.append(("Poor Diet Quality", 0.1))
-
-                    # Sort by contribution value
-                    contributions.sort(key=lambda x: x[1], reverse=True)
-
-                    if contributions:
-                        # Display top 5 contributions
-                        for i, (factor, weight) in enumerate(contributions[:5]):
-                            st.write(f"{i+1}. **{factor}** (Relative importance: {weight:.0%})")
-                    else:
-                        st.write("No significant risk factors detected based on standard thresholds.")
-
-            except Exception as e:
-                st.error(f"An error occurred during prediction: {str(e)}")
-                st.error("Please check your input values and try again.")
-                # For debugging in development, you might want to show the traceback
-                # st.exception(traceback.format_exc())
-
-    # Information section
-    with st.expander("ℹ️ About This Prediction Tool"):
-        st.write("""
-        ### How the Prediction Works
-
-        This diabetes risk prediction tool uses a multimodal learning approach called TriFusion-XAI:
-
-        1. **Three Specialized Models**:
-           - Clinical Model: Processes vital signs, demographics, and basic measurements
-           - Laboratory Model: Analyzes blood test results and biomarkers
-           - Lifestyle Model: Evaluates diet, exercise, sleep, and habits
-
-        2. **Ensemble Learning**:
-           - Each model generates a probability score for diabetes risk
-           - A meta-learner (logistic regression) combines these probabilities for the final prediction
-
-        3. **Risk Categories**:
-           - **Low Risk**: < 30% probability
-           - **Moderate Risk**: 30-70% probability
-           - **High Risk**: ≥ 70% probability
-
-        4. **Explainability**:
-           - SHAP values show which factors contribute most to the prediction
-           - Feature importance highlights key risk factors
-
-        ### Important Notes
-
-        - This tool is for **educational and screening purposes only**
-        - It is **not a substitute** for professional medical advice, diagnosis, or treatment
-        - Always consult with a healthcare provider for medical concerns
-        - Predictions are based on statistical patterns in the NHANES 2017-2020 dataset
-        - Individual risk may vary based on factors not captured in this model
-        """)
-
-        st.warning("""
-        ⚠️ **Medical Disclaimer**: This tool provides risk assessment based on statistical models
-        and should not be used as a diagnostic tool. Always consult healthcare professionals
-        for medical advice, diagnosis, or treatment.
-        """)
-
-if __name__ == "__main__":
-    main()
+        for modality in ["clinical", "laboratory", "lifestyle"]:
+            if modality in processed_inputs:
+                st.markdown(f"#### {modality.title()}")
+                st.dataframe(
+                    processed_inputs[modality],
+                    width="stretch",
+                    hide_index=True
+                )

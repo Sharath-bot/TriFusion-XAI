@@ -1,56 +1,168 @@
 TriFusion-XAI Project Status Update
-================================
+===================================
 
-COMPLETED PHASES:
-✅ Phase 1: Data Collection - Directory structure and download script created
-✅ Phase 2: Data Integration - Successfully merged all NHANES datasets using SEQN
-   - Found all 15 required files with _L suffix
-   - Created master dataset with 210 columns and 15,560 rows
-✅ Phase 3: Data Preprocessing - Cleaned and prepared data for modeling
-   - Features: 208 columns after cleaning
-   - Target: Diabetes indicator (DIQ010) with appropriate distribution
-✅ Phase 4: Modality Construction - Created modality-specific processed datasets
-   - Clinical: (15560, 97)
-   - Laboratory: (12198, 18)
-   - Lifestyle: (15560, 92)
-✅ Phase 5: Baseline Model Development - Trained Logistic Regression, Decision Tree, and Random Forest models
-✅ Phase 6: XGBoost Optimization - Trained XGBoost models with hyperparameter optimization
-✅ Phase 7: Late-Fusion Stacking - Implemented late-fusion stacking framework
-✅ Phase 8: Model Evaluation - Comprehensive model evaluation completed
-✅ Phase 9: Explainable AI (SHAP) - SHAP explanations implemented
-✅ Phase 10: Streamlit Deployment - Interactive deployment application completed
+Last updated: 2026-07-06
 
-FILES CREATED:
-- data/processed/master_dataset.csv
-- data/processed/X_processed.csv (features)
-- data/processed/y_processed.csv (target)
-- data/processed/*_processed.csv (modality-specific data)
-- src/data/download_nhanes.py
-- src/data/integrate.py
-- src/data/preprocess.py
-- src/data/construct_modalities.py
-- src/train_baseline.py
-- src/train_xgboost.py
-- src/train_fusion.py
-- src/evaluate_models.py
-- src/explain_with_shap.py
-- src/config.py
-- src/compute_preprocess_params.py
-- src/preprocessing_params.pkl
-- streamlit_app/app.py
-- streamlit_app/pages/Predict_Diabetes.py
-- models/ (trained models for all modalities)
-- results/ (evaluation metrics and visualizations)
-- preprocessing_params.pkl (preprocessing parameters)
-- xgboost_*.db (XGBoost model files)
+Current state
+-------------
+The project is functionally complete as a research prototype and local Streamlit deployment. The current working version is the v2 deployment workflow, using saved preprocessing artifacts, modality-specific XGBoost models, and a late-fusion Logistic Regression model.
+
+Completed phases
+----------------
+1. Data collection
+   - NHANES source files were organized by Clinical, Laboratory, and Lifestyle modality.
+
+2. Data integration
+   - NHANES records were merged using SEQN.
+   - Earlier master integration produced 15,560 rows and 210 columns.
+
+3. Feature audit and preprocessing
+   - Leakage-prone diabetes diagnosis variables were removed from the deployment feature set.
+   - Saved imputers, scalers, and preprocessing metadata were created for deployment.
+   - Current deployment-ready data is stored in data/processed_v2_deployment/.
+
+4. Modality construction
+   - Clinical, Laboratory, and Lifestyle datasets were prepared separately.
+   - Current deployment feature groups:
+     - Clinical: age, gender, height, weight, BMI, waist, systolic BP, diastolic BP.
+     - Laboratory: HbA1c, fasting glucose, cholesterol, HDL, triglycerides, LDL.
+     - Lifestyle: smoking, physical activity, alcohol, sleep, diet, milk-product consumption.
+
+5. Baseline split experiments
+   - Baseline experiments were completed for 50/50, 70/30, 75/25, 80/20, and 90/10 splits.
+   - Results are saved in results/baseline_v2/.
+   - The split-analysis narrative is included in docs/TriFusion_XAI_Results_and_Split_Analysis.docx.
+
+6. XGBoost optimization
+   - Deployment v2 optimized XGBoost models were trained for Clinical, Laboratory, and Lifestyle modalities.
+   - Current model artifacts are saved in models/deployment/xgboost/.
+   - Best parameters and evaluation metrics are saved in results/deployment_v2/xgboost/.
+
+7. Late-fusion stacking
+   - Final late-fusion Logistic Regression model was trained on modality probability outputs.
+   - Current fusion artifact is saved in models/deployment/late_fusion/late_fusion.pkl.
+
+8. Model evaluation
+   - Final deployment late-fusion metrics:
+     - Accuracy: 0.933753
+     - Precision: 0.724000
+     - Recall: 0.670370
+     - F1: 0.696154
+     - Specificity: 0.967376
+     - Balanced Accuracy: 0.818873
+     - ROC-AUC: 0.939677
+     - MCC: 0.659654
+   - Final holdout size: 2,385 test samples.
+   - Training size: 9,537 samples.
+
+9. Explainability
+   - v2 SHAP feature-importance outputs are available in results/deployment_v2/shap/.
+   - Streamlit SHAP page reads the current v2 SHAP outputs.
+   - Prediction page includes SHAP feature-importance tables after assessment.
+
+10. Streamlit deployment
+    - Streamlit app is connected to deployment v2 artifacts.
+    - Prediction page uses saved v2 preprocessing and models.
+    - Model Performance page includes guide-ready train/test split tables.
+    - UI was updated to a calmer medical screening style.
+    - The app now presents output as screening decision support, not a diagnosis.
+
+Clinical guardrail
+------------------
+The prediction utility includes an ADA-style lab threshold guardrail:
+
+- HbA1c >= 6.5% or fasting glucose >= 126 mg/dL elevates the display label to High.
+- HbA1c 5.7-6.4% or fasting glucose 100-125 mg/dL elevates the display label to at least Moderate.
+- The model probability and model risk label are still shown separately.
+
+This guardrail makes real-world inputs more clinically sensible for demonstration, but it does not make the system a diagnostic device.
+
+Generated document
+------------------
+Created:
+
+- docs/TriFusion_XAI_Results_and_Split_Analysis.docx
+
+The document covers:
+
+- why multiple train-test splits were tested;
+- split comparison across 50/50, 70/30, 75/25, 80/20, and 90/10;
+- model-wise and modality-wise observations;
+- winner and trend analysis;
+- final 80/20 deployment justification;
+- likely guide/examiner questions;
+- deployment readiness notes.
+
+The document builder is:
+
+- tools/build_results_analysis_doc.py
+
+Verification performed
+----------------------
+Completed checks:
+
+- Python compile checks passed for Streamlit app pages and utility modules.
+- Streamlit AppTest passed for:
+  - Predict_Diabetes.py
+  - Model_Performance.py
+  - 03_SHAP_Explainability.py
+- Real-world predictor checks passed:
+  - healthy adult profile -> Low risk;
+  - prediabetes-range labs -> Moderate display label through guardrail;
+  - diabetes-range labs -> High risk and positive screening classification.
+- Local app endpoint returned HTTP 200 at:
+  - http://localhost:8501/Predict_Diabetes
+- Results document was rendered through Word PDF export and visually checked page-by-page.
+
+Current app-critical files
+--------------------------
+Do not remove these if the app should keep running:
+
+- streamlit_app/
+- src/deployment_training/
+- models/deployment/
+- data/processed_v2_deployment/
+- results/deployment_v2/
+- configs/
 - requirements.txt
-- README.md
-- TRAINING_SUMMARY.md
 
-NEXT STEPS:
-1. Perform final project cleanup (remove duplicate folders and temporary files)
-2. Conduct final testing of the complete pipeline
-3. Prepare for deployment or sharing
+Important thesis/review files
+-----------------------------
+Keep these for explanation, reproducibility, and guide review:
 
-All phases of the TriFusion-XAI project have been completed successfully.
-The system is ready for use via the Streamlit interface at streamlit_app/app.py
+- notebooks/
+- results/baseline_v2/
+- results/final_model_comparison.csv
+- results/baseline_model_results.json
+- results/xgboost_results.json
+- results/fusion_results.json
+- docs/TriFusion_XAI_Results_and_Split_Analysis.docx
+- tools/build_results_analysis_doc.py
+
+Cleanup candidates
+------------------
+These are not required for the current Streamlit deployment app:
+
+- .idea/
+- docs/qa_render/
+- CLEANUP_BACKUP_20260630_223959/
+- models/backup_old/
+- streamlit_app/app.py.backup
+- check_models.py
+- test_scaled_prediction..py
+- result.py
+- xgboost_clinical.db
+- xgboost_laboratory.db
+- xgboost_lifestyle.db
+
+Recommended next steps
+----------------------
+1. Decide whether to archive or delete backup and temporary folders.
+2. Keep deployment artifacts separate from older experiment artifacts.
+3. Add confidence intervals or repeated-seed validation before making publication-level statistical claims.
+4. Add calibration analysis and external validation before describing the model as clinically deployable.
+5. Specify a project license before public sharing.
+
+Summary
+-------
+All major project phases are complete for a local research prototype. The current Streamlit application is ready for demonstration and guide review. The system should be described as an explainable diabetes risk screening support prototype, not as a clinical diagnostic system.
